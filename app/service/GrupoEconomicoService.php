@@ -16,15 +16,25 @@ class GrupoEconomicoService
     {
         $offset = max(0, min($offset, 2147483600));
         $db = TTransaction::get();
-        $where = 'g.deleted_at IS NULL AND (LOWER(g.nome) LIKE LOWER(:busca) OR EXISTS (SELECT 1 FROM public.grupo_economico_cliente m JOIN pessoa p ON p.id = m.pessoa_id WHERE m.grupo_id = g.id AND LOWER(p.razao_social) LIKE LOWER(:empresa)))';
-        $params = [':busca' => '%' . $busca . '%', ':empresa' => '%' . $busca . '%'];
+        $where = 'g.deleted_at IS NULL';
+        $params = [];
+        if ($busca !== '') {
+            $where .= ' AND (g.nome ILIKE :busca OR EXISTS (
+                SELECT 1 FROM public.grupo_economico_cliente m
+                JOIN public.view_grupo_economico_empresa p ON p.id = m.pessoa_id
+                WHERE m.grupo_id = g.id AND (p.razao_social ILIKE :empresa
+                    OR p.documento_busca ILIKE :documento OR p.documento_formatado ILIKE :documento_formatado)
+            ))';
+            $termo = '%' . $busca . '%';
+            $params = [':busca' => $termo, ':empresa' => $termo, ':documento' => $termo, ':documento_formatado' => $termo];
+        }
         $count = $db->prepare("SELECT COUNT(*) FROM public.grupo_economico g WHERE $where");
         $count->execute($params);
         $total = (int) $count->fetchColumn();
         if ($total && $offset >= $total) {
             $offset = (int) (floor(($total - 1) / 20) * 20);
         }
-        $query = $db->prepare("SELECT g.id, g.nome, p.razao_social AS principal, (SELECT COUNT(*) FROM public.grupo_economico_cliente m WHERE m.grupo_id = g.id) AS empresas FROM public.grupo_economico g LEFT JOIN pessoa p ON p.id = g.cliente_principal_id WHERE $where ORDER BY g.nome, g.id LIMIT 20 OFFSET $offset");
+        $query = $db->prepare("SELECT g.id, g.nome, (SELECT COUNT(*) FROM public.grupo_economico_cliente m WHERE m.grupo_id = g.id) AS empresas FROM public.grupo_economico g WHERE $where ORDER BY g.nome, g.id LIMIT 20 OFFSET $offset");
         $query->execute($params);
         return ['items' => $query->fetchAll(PDO::FETCH_OBJ), 'total' => $total, 'offset' => $offset];
     }
@@ -32,7 +42,7 @@ class GrupoEconomicoService
     public static function obter(int $id): array
     {
         $db = TTransaction::get();
-        $query = $db->prepare('SELECT id, nome, cliente_principal_id FROM public.grupo_economico WHERE id = ? AND deleted_at IS NULL');
+        $query = $db->prepare('SELECT id, nome FROM public.grupo_economico WHERE id = ? AND deleted_at IS NULL');
         $query->execute([$id]);
         $grupo = $query->fetch(PDO::FETCH_ASSOC);
         if (!$grupo) {
@@ -40,24 +50,21 @@ class GrupoEconomicoService
         }
         $query = $db->prepare('SELECT pessoa_id FROM public.grupo_economico_cliente WHERE grupo_id = ? ORDER BY pessoa_id');
         $query->execute([$id]);
-        $grupo['empresas'] = array_values(array_filter($query->fetchAll(PDO::FETCH_COLUMN), static function ($pessoaId) use ($grupo) {
-            return (int) $pessoaId !== (int) $grupo['cliente_principal_id'];
-        }));
+        $grupo['empresas'] = $query->fetchAll(PDO::FETCH_COLUMN);
         return $grupo;
     }
 
     /** Chamada dentro de uma transação do minicrm. */
-    public static function salvar($id, $nome, $principal, $empresas): int
+    public static function salvar($id, $nome, $empresas): int
     {
         $id = $id === '' || $id === null ? null : self::id($id);
         if (!is_string($nome) || trim($nome) === '' || mb_strlen(trim($nome)) > 150) {
             throw new DomainException('Informe o nome do grupo com até 150 caracteres.');
         }
-        $principal = self::id($principal);
-        if (!is_array($empresas) || count($empresas) > 1000) {
-            throw new DomainException('Selecione as empresas vinculadas.');
+        if (!is_array($empresas) || !$empresas || count($empresas) > 1000) {
+            throw new DomainException('Selecione de 1 a 1.000 empresas vinculadas.');
         }
-        $ids = array_values(array_unique(array_merge([$principal], array_map([self::class, 'id'], $empresas))));
+        $ids = array_values(array_unique(array_map([self::class, 'id'], $empresas)));
         sort($ids, SORT_NUMERIC);
         $db = TTransaction::get();
         if ($id !== null) {
@@ -74,12 +81,12 @@ class GrupoEconomicoService
             throw new DomainException('Uma ou mais empresas selecionadas não são clientes válidos no cadastro.');
         }
         if ($id === null) {
-            $query = $db->prepare('INSERT INTO public.grupo_economico (nome, cliente_principal_id, created_at, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING id');
-            $query->execute([trim($nome), $principal]);
+            $query = $db->prepare('INSERT INTO public.grupo_economico (nome) VALUES (?) RETURNING id');
+            $query->execute([trim($nome)]);
             $id = (int) $query->fetchColumn();
         } else {
-            $query = $db->prepare('UPDATE public.grupo_economico SET nome = ?, cliente_principal_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?');
-            $query->execute([trim($nome), $principal, $id]);
+            $query = $db->prepare('UPDATE public.grupo_economico SET nome = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?');
+            $query->execute([trim($nome), $id]);
             $query = $db->prepare('DELETE FROM public.grupo_economico_cliente WHERE grupo_id = ?');
             $query->execute([$id]);
         }
@@ -99,7 +106,7 @@ class GrupoEconomicoService
         if (!$query->fetchColumn()) {
             throw new DomainException('Grupo não encontrado ou já arquivado.');
         }
-        $query = $db->prepare('UPDATE public.grupo_economico SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP, cliente_principal_id = NULL WHERE id = ?');
+        $query = $db->prepare('UPDATE public.grupo_economico SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?');
         $query->execute([$id]);
         $query = $db->prepare('DELETE FROM public.grupo_economico_cliente WHERE grupo_id = ?');
         $query->execute([$id]);

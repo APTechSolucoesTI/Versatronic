@@ -115,8 +115,9 @@ try {
         7=>'Faturado em conflito',8=>'Origem do representante A',9=>'Origem do representante B',10=>'Origem com prazo vencido',
         11=>'Filial sem prazo válido',12=>'Cliente individual ativo',13=>'Cliente individual inativo',14=>'Pessoa sem vínculo de cliente'];
     $insertPessoa = $db->prepare('INSERT INTO pessoa (id,codigo,tipo_pessoa_id,razao_social,nome_fantasia,cpf_cnpj,categoria_cliente_id,ativo) VALUES (?, ?, 1, ?, ?, ?, 6, \'S\')');
+    $documentos = [1 => '12345678000190', 2 => '98.765.432/0001-10'];
     foreach ($names as $id => $nome) {
-        $insertPessoa->execute([$id, 'C' . $id, $nome, $nome, str_pad((string) $id, 14, '0', STR_PAD_LEFT)]);
+        $insertPessoa->execute([$id, 'C' . $id, $nome, $nome, $documentos[$id] ?? str_pad((string) $id, 14, '0', STR_PAD_LEFT)]);
         $rep = in_array($id, [6,9,12], true) ? 2 : ($id === 7 ? 3 : 1);
         $db->exec("INSERT INTO complemento (pessoa_id,representante_id,created_at) VALUES ($id,$rep,CURRENT_TIMESTAMP);
             INSERT INTO interacao (id,tipo_interacao_id,cliente_id,vendedor_id,etapa_interacao_id,data_inicio) VALUES ($id,1,$id,1,1,CURRENT_DATE)");
@@ -127,29 +128,33 @@ try {
     }
     $db->exec("INSERT INTO interacao_atividade (interacao_id,tipo_atividade_id,estado_atividade_id,horario_final) VALUES (10,2,2,CURRENT_DATE - INTERVAL '30 days');
         INSERT INTO comissao_repres_excecao (pessoa_id,representante_id,tipo_comissao,valor,ativo) VALUES (1,1,'P',12,'S')");
-    $alfa = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Alfa', 1, [1,2]));
-    $beta = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Beta', 3, [3,4]));
-    $diretoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Direto', 5, [5,6]));
-    $conflitoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Conflito', 7, [7,8,9]));
-    $vencidoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Vencido', 10, [10,11]));
+    $db->beginTransaction();
+    $alfa = (int) $db->query("INSERT INTO grupo_economico (nome,cliente_principal_id) VALUES ('Grupo Alfa',1) RETURNING id")->fetchColumn();
+    $db->exec("INSERT INTO grupo_economico_cliente (grupo_id,pessoa_id) VALUES ($alfa,1),($alfa,2)");
+    $db->commit();
+    $db->exec(file_get_contents('app/database/migrations/20261201_003_grupo_economico_sem_principal.sql'));
+
+    $beta = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Beta', [3,4,4]));
+    $diretoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Direto', [5,6]));
+    $conflitoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Conflito', [7,8,9]));
+    $vencidoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Vencido', [10,11]));
     $list = grupoTransaction(fn()=>GrupoEconomicoService::listar('filial alfa'));
     grupoCheck($list['total'] === 1 && (int) $list['items'][0]->id === $alfa, 'CRUD pesquisa por empresa vinculada, sem duplicar grupos');
     $loaded = grupoTransaction(fn()=>GrupoEconomicoService::obter($alfa));
-    grupoCheck((int) $loaded['cliente_principal_id'] === 1 && array_map('intval', $loaded['empresas']) === [2], 'CRUD carrega empresa principal separada das filiais');
-    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo duplicado', 1, [1,13])), 'Unicidade impede cliente em dois grupos', '23505');
+    grupoCheck(array_map('intval', $loaded['empresas']) === [1,2] && !array_key_exists('cliente_principal_id', $loaded),
+        'Migração mantém a antiga principal e os demais vínculos na mesma lista');
+    foreach (['12.345.678/0001-90', '98765432000110'] as $cnpj) {
+        $porCnpj = grupoTransaction(fn()=>GrupoEconomicoService::listar($cnpj));
+        grupoCheck($porCnpj['total'] === 1 && (int) $porCnpj['items'][0]->id === $alfa, 'Listagem encontra CNPJ com ou sem máscara: ' . $cnpj);
+    }
+    $rotulos = $db->query('SELECT rotulo FROM view_grupo_economico_empresa WHERE id IN (1,2) ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+    grupoCheck($rotulos === ['12.345.678/0001-90 — Matriz Alfa', '98.765.432/0001-10 — Filial Alfa'], 'Seletor combina CNPJ formatado e razão social');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo duplicado', [1,13])), 'Unicidade impede cliente em dois grupos', '23505');
     grupoCheck((int) $db->query('SELECT count(*) FROM grupo_economico')->fetchColumn() === 5, 'Falha de unicidade não deixa grupo parcial');
-    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Inválido', 0, [13])), 'Empresa principal inválida é rejeitada');
-    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Inválido', 14, [14])), 'Pessoa que não é cliente não entra em grupo');
-    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, ' ', 12, [12])), 'Nome vazio é rejeitado');
-    grupoReject(function () use ($db) {
-        $db->beginTransaction();
-        try {
-            $db->exec("INSERT INTO grupo_economico (nome,cliente_principal_id) VALUES ('Principal sem associação',12)");
-            $db->commit();
-        } finally {
-            if ($db->inTransaction()) { $db->rollBack(); }
-        }
-    }, 'Constraint diferida exige vínculo da empresa principal no commit', '23503');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Vazio', [])), 'Grupo sem empresa é rejeitado');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Inválido', [0,13])), 'Empresa inválida é rejeitada');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Inválido', [14])), 'Pessoa que não é cliente não entra em grupo');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, ' ', [12])), 'Nome vazio é rejeitado');
 
     $filial = grupoResolve($db, 2, $today);
     grupoCheck($filial['cliente_ativo'] && (int) $filial['representante_id'] === 1
@@ -185,10 +190,11 @@ try {
         && $classification[13]['dentro_prazo_ambos'] === 'Não', 'Wrapper de classificação ativa pelo grupo e conserva estados individuais');
 
     $insertNota = $db->prepare('INSERT INTO nota_baixada (id,coligada_id,nota_status_id,numero,documento,valor_total,data_emissao,data_emissao_os,tem_comissao,comissao,comissao_grupo) VALUES (?,1,1,?,?,1000,CURRENT_DATE,CURRENT_DATE - INTERVAL \'2 days\',?,?,CAST(? AS jsonb))');
-    $insertNota->execute([101,'000101',str_pad('2',14,'0',STR_PAD_LEFT),'S',120,json_encode($filial['comissao_grupo'], JSON_THROW_ON_ERROR)]);
+    $cnpjFilial = preg_replace('/[^0-9]/', '', $documentos[2]);
+    $insertNota->execute([101,'000101',$cnpjFilial,'S',120,json_encode($filial['comissao_grupo'], JSON_THROW_ON_ERROR)]);
     $insertNota->execute([102,'000102',str_pad('7',14,'0',STR_PAD_LEFT),'G',0,json_encode($conflito['comissao_grupo'], JSON_THROW_ON_ERROR)]);
     $insertNota->execute([103,'000103',str_pad('12',14,'0',STR_PAD_LEFT),'S',25,null]);
-    $insertNota->execute([104,'000104',str_pad('2',14,'0',STR_PAD_LEFT),null,0,null]);
+    $insertNota->execute([104,'000104',$cnpjFilial,null,0,null]);
     $insertNota->execute([105,'000105',str_pad('7',14,'0',STR_PAD_LEFT),null,0,null]);
     $insertNota->execute([106,'000106',str_pad('5',14,'0',STR_PAD_LEFT),null,0,null]);
     $db->exec('CREATE TABLE fixture_totvs_rateio (codcoligada integer,numeromov text,codcusto text,valor numeric,data_emissao date)');
@@ -225,7 +231,9 @@ try {
         && json_decode($directPaid['comissao_grupo'], true)['modo'] === 'individual',
         'Serviço remunera representante direto elegível sem substituir pela regra do grupo');
 
-    grupoTransaction(fn()=>GrupoEconomicoService::salvar($alfa, 'Grupo Alfa renomeado', 1, [1,2]));
+    grupoTransaction(fn()=>GrupoEconomicoService::salvar($alfa, 'Grupo Alfa renomeado', [2]));
+    $alfaEditado = grupoTransaction(fn()=>GrupoEconomicoService::obter($alfa));
+    grupoCheck(array_map('intval', $alfaEditado['empresas']) === [2], 'Edição permite remover a antiga empresa principal');
     $db->exec("UPDATE representante SET razao_social='Representante alterado ' || id; UPDATE complemento SET representante_id=3 WHERE pessoa_id=2");
     $viewSaved = $db->query('SELECT representante,comissao_grupo FROM view_comissao_repres WHERE id=101')->fetch(PDO::FETCH_ASSOC);
     grupoCheck($viewSaved['representante'] === 'Representante A' && json_decode($viewSaved['comissao_grupo'], true)['grupo_nome'] === 'Grupo Alfa',
@@ -239,7 +247,7 @@ try {
         && (float) $db->query('SELECT sum(comissao_centro_custo) FROM centro_custo_nota WHERE nota_baixada_id=104')->fetchColumn() === 120.0,
         'Reprocessamento não troca atribuição nem recria rateio de grupo já fechado');
     grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::obter($alfa)), 'Grupo arquivado não retorna no editor');
-    grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Novo grupo permitido', 1, [1,2]));
+    grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Novo grupo permitido', [1,2]));
     grupoCheck(true, 'Empresas de grupo arquivado podem entrar em novo grupo');
 
     grupoTransaction(fn()=>GrupoEconomicoService::arquivar($conflitoGrupo));

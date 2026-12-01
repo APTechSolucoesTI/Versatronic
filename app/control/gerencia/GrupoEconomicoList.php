@@ -20,14 +20,16 @@ class GrupoEconomicoList extends TPage
         $busca = new TEntry('busca');
         $busca->setSize('100%');
         $busca->setMaxLength(150);
-        $search->addFields([new TLabel('Buscar por grupo ou empresa'), $busca]);
+        $labelBusca = new TLabel('Buscar por grupo, razão social ou CNPJ');
+        $labelBusca->setProperty('for', $busca->getId());
+        $search->addFields([$labelBusca, $busca]);
         $search->addAction('Buscar', new TAction([$this, 'onSearch']), 'fas:search');
         $search->addAction('Novo grupo', new TAction([self::class, 'onEdit'], ['static' => 1]), 'fas:plus');
         $search->setData((object) ['busca' => TSession::getValue('grupo_economico_busca') ?? '']);
 
         $this->grid = new BootstrapDatagridWrapper(new TDataGrid());
         $this->grid->style = 'width:100%';
-        foreach (['nome' => 'Grupo', 'principal' => 'Empresa principal', 'empresas' => 'Empresas'] as $field => $label) {
+        foreach (['nome' => 'Grupo', 'empresas' => 'Empresas vinculadas'] as $field => $label) {
             $column = new TDataGridColumn($field, $label, $field === 'empresas' ? 'right' : 'left');
             if ($field !== 'empresas') {
                 $column->setTransformer(function ($value) { return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); });
@@ -120,7 +122,7 @@ class GrupoEconomicoList extends TPage
     {
         self::autorizar();
         try {
-            $dados = ['id' => '', 'nome' => '', 'cliente_principal_id' => '', 'empresas' => []];
+            $dados = ['id' => '', 'nome' => '', 'empresas' => []];
             if (!empty($param['key'])) {
                 TTransaction::open('minicrm');
                 $dados = GrupoEconomicoService::obter(GrupoEconomicoService::id($param['key']));
@@ -142,20 +144,20 @@ class GrupoEconomicoList extends TPage
             $criteria = new TCriteria();
             $criteria->add(new TFilter('deleted_at', 'is', null));
             $criteria->add(new TFilter('id', 'in', '(SELECT pessoa_id FROM pessoa_grupo WHERE grupo_id = ' . (int) Grupo::CLIENTE . ')'));
-            $principal = new TDBUniqueSearch('cliente_principal_id', 'minicrm', 'Pessoa', 'id', 'razao_social', 'razao_social asc', $criteria);
-            $empresas = new TDBMultiSearch('empresas', 'minicrm', 'Pessoa', 'id', 'razao_social', 'razao_social asc', $criteria);
-            $principal->setMinLength(2);
-            $principal->setMask('{razao_social}');
+            $empresas = new TDBMultiSearch('empresas', 'minicrm', 'ViewGrupoEconomicoEmpresa', 'id', 'razao_social', 'razao_social asc', $criteria);
+            $empresas->disableIdSearch();
+            $empresas->setFilterColumns(['razao_social', 'documento_busca', 'documento_formatado']);
             $empresas->setMinLength(2);
-            $empresas->setMask('{razao_social}');
+            $empresas->setMask('{rotulo_seletor}');
+            $empresas->setProperty('placeholder', 'Digite o CNPJ ou a razão social');
             $nome->setProperty('aria-required', 'true');
-            $principal->setProperty('aria-required', 'true');
-            foreach ([$nome, $principal, $empresas] as $field) {
+            $empresas->setProperty('aria-required', 'true');
+            foreach ([$nome, $empresas] as $field) {
                 $field->setSize('100%');
                 if ($somenteLeitura) { $field->setEditable(false); }
             }
             $form->addFields([$id, $csrf]);
-            foreach (['Nome do grupo' => $nome, 'Empresa principal' => $principal, 'Empresas vinculadas' => $empresas] as $texto => $field) {
+            foreach (['Nome do grupo' => $nome, 'Empresas vinculadas' => $empresas] as $texto => $field) {
                 $label = new TLabel($texto);
                 $label->setProperty('for', $field->getId());
                 $form->addFields([$label, $field]);
@@ -193,7 +195,7 @@ class GrupoEconomicoList extends TPage
         try {
             $state = self::validarPost('save');
             TTransaction::open('minicrm');
-            GrupoEconomicoService::salvar($_POST['id'] ?? '', $_POST['nome'] ?? null, $_POST['cliente_principal_id'] ?? null, $_POST['empresas'] ?? []);
+            GrupoEconomicoService::salvar($_POST['id'] ?? '', $_POST['nome'] ?? null, $_POST['empresas'] ?? []);
             TTransaction::close();
             TSession::setValue(self::TOKEN, null);
             TWindow::closeWindow($state['window']);
