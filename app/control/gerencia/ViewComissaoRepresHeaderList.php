@@ -66,7 +66,7 @@ class ViewComissaoRepresHeaderList extends TPage
         $categoria_cliente->setChangeAction(new TAction([$this, 'onSearch'], ['static'=>'1', 'target_container' => $param['target_container'] ?? null]));
         $tem_comissao->setChangeAction(new TAction([$this, 'onSearch'], ['static'=>'1', 'target_container' => $param['target_container'] ?? null]));
 
-        $tem_comissao->addItems(["S"=>"Sim","N"=>"Não"]);
+        $tem_comissao->addItems(["S"=>"Sim","N"=>"Não","C"=>"Cancelada","P"=>"Confirmada","G"=>"Pendente — conflito de grupo"]);
         $data_emissao->setMask('dd/mm/yyyy');
         $data_emissao_os->setMask('dd/mm/yyyy');
 
@@ -109,6 +109,9 @@ class ViewComissaoRepresHeaderList extends TPage
 
         $column_coligada_id_transformed = new TDataGridColumn('coligada_id', "Coligada", 'left');
         $column_representante = new TDataGridColumn('representante', "Representante", 'left');
+        $column_grupo = new TDataGridColumn('comissao_grupo', 'Grupo / origem', 'left');
+        $column_grupo->setTransformer([self::class, 'formatarGrupoComissao']);
+        $column_grupo->disableHtmlConversion();
         $column_numero_nota = new TDataGridColumn('numero_nota', "Número NF", 'left' , '6%');
         $column_data_emissao_transformed = new TDataGridColumn('data_emissao', "Data Emissão", 'left');
         $column_data_emissao_os_transformed = new TDataGridColumn('data_emissao_os', "Data da O.S", 'left');
@@ -204,6 +207,11 @@ class ViewComissaoRepresHeaderList extends TPage
                 $texto = 'CONFIRMADA';
                 $cor   = '#0D6EFD';
             }
+            elseif ($valor === 'G')
+            {
+                $texto = 'PENDENTE';
+                $cor   = '#FEF3C7';
+            }
             else
             {
                 $texto = 'NÃO';
@@ -234,6 +242,17 @@ class ViewComissaoRepresHeaderList extends TPage
             ";
 
             $label->add($texto);
+            if ($valor === 'G') {
+                $label->style .= 'background-color: #FEF3C7; color: #854D0E;';
+                $contexto = new TElement('div');
+                $contexto->title = 'Pendente — conflito de grupo. A Gerência deve escolher um dos representantes registrados no cálculo.';
+                $contexto->add($label);
+                $aviso = new TElement('div');
+                $aviso->style = 'font-size: 12px; margin-top: 4px; white-space: nowrap;';
+                $aviso->add('Conflito de grupo');
+                $contexto->add($aviso);
+                return $contexto;
+            }
 
             /*
              * Cancelada ou Confirmada:
@@ -320,6 +339,7 @@ class ViewComissaoRepresHeaderList extends TPage
 
         $this->datagrid->addColumn($column_coligada_id_transformed);
         $this->datagrid->addColumn($column_representante);
+        $this->datagrid->addColumn($column_grupo);
         $this->datagrid->addColumn($column_numero_nota);
         $this->datagrid->addColumn($column_data_emissao_transformed);
         $this->datagrid->addColumn($column_data_emissao_os_transformed);
@@ -347,10 +367,21 @@ class ViewComissaoRepresHeaderList extends TPage
         $action_ControleNotaFormConfirmar_onShow->setLabel("");
         $action_ControleNotaFormConfirmar_onShow->setImage('fas:check-circle #4CAF50');
         $action_ControleNotaFormConfirmar_onShow->setField(self::$primaryKey);
+        $action_ControleNotaFormConfirmar_onShow->setDisplayCondition([self::class, 'canConfirmarSemConflito']);
 
         $action_ControleNotaFormConfirmar_onShow->setParameter('key', '{id}');
 
         $this->datagrid->addAction($action_ControleNotaFormConfirmar_onShow);
+
+        $action_resolver_grupo = new TDataGridAction([self::class, 'onResolverGrupo']);
+        $action_resolver_grupo->setUseButton(false);
+        $action_resolver_grupo->setButtonClass('btn btn-default btn-sm');
+        $action_resolver_grupo->setLabel('Resolver conflito de grupo');
+        $action_resolver_grupo->setImage('fas:user-check #1686A7');
+        $action_resolver_grupo->setField(self::$primaryKey);
+        $action_resolver_grupo->setParameter('key', '{id}');
+        $action_resolver_grupo->setDisplayCondition([self::class, 'canResolverGrupo']);
+        $this->datagrid->addAction($action_resolver_grupo);
 
         $action_onVisualizarInteracao = new TDataGridAction(array('ViewComissaoRepresHeaderList', 'onVisualizarInteracao'));
         $action_onVisualizarInteracao->setUseButton(false);
@@ -388,10 +419,14 @@ class ViewComissaoRepresHeaderList extends TPage
         {
             $tr->add(TElement::tag('td', ''));
         }
+        if (!$action_resolver_grupo->isHidden()) {
+            $tr->add(TElement::tag('td', ''));
+        }
         $td_coligada_id = TElement::tag('td', $coligada_id);
         $tr->add($td_coligada_id);
         $td_representante = TElement::tag('td', $representante);
         $tr->add($td_representante);
+        $tr->add(TElement::tag('td', ''));
         $td_numero_nota = TElement::tag('td', $numero_nota);
         $tr->add($td_numero_nota);
         $td_data_emissao = TElement::tag('td', $data_emissao);
@@ -480,6 +515,249 @@ class ViewComissaoRepresHeaderList extends TPage
 
         parent::add($container);
 
+    }
+
+    private static function snapshotGrupo($object): array
+    {
+        $valor = $object->comissao_grupo ?? null;
+        if (is_array($valor)) {
+            return $valor;
+        }
+        if (!is_string($valor) || $valor === '') {
+            return [];
+        }
+        $snapshot = json_decode($valor, true, 32);
+        return is_array($snapshot) ? $snapshot : [];
+    }
+
+    private static function textoSeguro($valor): string
+    {
+        return htmlspecialchars(is_scalar($valor) ? (string) $valor : '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    public static function formatarGrupoComissao($value, $object, $row = null, $cell = null, $lastRow = null)
+    {
+        $snapshot = self::snapshotGrupo($object);
+        $contexto = new TElement('div');
+        if (!$snapshot) {
+            $contexto->add('—');
+            $contexto->title = 'Nota sem registro de origem por grupo econômico.';
+            return $contexto;
+        }
+        $grupo = is_string($snapshot['grupo_nome'] ?? null) ? trim($snapshot['grupo_nome']) : '';
+        $origem = is_string($snapshot['origem_nome'] ?? null) ? trim($snapshot['origem_nome']) : '';
+        $contexto->add(self::textoSeguro($grupo !== '' ? $grupo : 'Individual'));
+        $detalhe = new TElement('div');
+        $detalhe->style = 'font-size: 12px; margin-top: 4px;';
+        if (($snapshot['modo'] ?? '') === 'conflito') {
+            $detalhe->add('Origem aguardando decisão da Gerência');
+        } elseif ($origem !== '') {
+            $detalhe->add('Origem: ' . self::textoSeguro($origem));
+        } elseif (($snapshot['modo'] ?? '') === 'inelegivel') {
+            $detalhe->add('Sem representante elegível no cálculo');
+        } else {
+            $detalhe->add('Representante direto do cliente');
+        }
+        $contexto->add($detalhe);
+        $contexto->title = 'Origem registrada no cálculo da comissão. Mudanças posteriores no grupo não alteram esta atribuição.';
+        return $contexto;
+    }
+
+    private static function podeResolverGrupo(): bool
+    {
+        if (!TSession::getValue('logged') || (int) TSession::getValue('userid') < 1
+            || !SystemPermission::checkPermission(self::class)
+            || !SystemPermission::checkPermission('GrupoEconomicoList')) {
+            return false;
+        }
+        $acoes = TSession::getValue('programs_actions');
+        foreach ([self::class => ['onResolverGrupo', 'onSalvarResolucaoGrupo'], 'GrupoEconomicoList' => ['onSave', 'onSalvar']] as $classe => $metodos) {
+            foreach ($metodos as $metodo) {
+                if (isset($acoes[$classe][$metodo]) && $acoes[$classe][$metodo] == false) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    public static function canResolverGrupo($object): bool
+    {
+        return ($object->tem_comissao ?? '') === 'G' && self::podeResolverGrupo();
+    }
+
+    public static function canConfirmarSemConflito($object): bool
+    {
+        $status = $object->tem_comissao ?? '';
+        return $status !== 'G' && (empty($object->comissao_grupo) || $status === 'N');
+    }
+
+    private static function idResolucao($valor): int
+    {
+        $id = filter_var($valor, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 2147483647]]);
+        if ($id === false) {
+            throw new DomainException('Selecione uma nota e um representante válidos.');
+        }
+        return $id;
+    }
+
+    /** Only candidates captured in the invoice snapshot may be selected. */
+    private static function candidatosResolucao($nota): array
+    {
+        $snapshot = self::snapshotGrupo($nota);
+        if (($nota->tem_comissao ?? '') !== 'G' || ($snapshot['modo'] ?? '') !== 'conflito'
+            || !is_array($snapshot['candidatos'] ?? null) || !$snapshot['candidatos']) {
+            throw new DomainException('Esta nota não possui conflito de grupo pendente. Atualize a listagem.');
+        }
+        return $snapshot['candidatos'];
+    }
+
+    public static function onResolverGrupo($param = null)
+    {
+        if (!self::podeResolverGrupo()) {
+            new TMessage('error', 'Você não tem permissão para resolver conflitos de grupo.');
+            return;
+        }
+        $aberta = false;
+        try {
+            $notaId = self::idResolucao($param['key'] ?? null);
+            TTransaction::open(self::$database);
+            $aberta = true;
+            $nota = new ViewComissaoRepres($notaId);
+            $candidatos = self::candidatosResolucao($nota);
+            $snapshot = self::snapshotGrupo($nota);
+            TTransaction::close();
+            $aberta = false;
+
+            $window = TWindow::create('Resolver conflito de grupo', 0.65, null);
+            $window->setMinWidth(0.95, 600);
+            $window->removePadding();
+            $form = new BootstrapFormBuilder('form_resolver_comissao_grupo');
+            $intro = new TElement('p');
+            $intro->add('Nota ' . self::textoSeguro($nota->numero_nota) . ' · ' . self::textoSeguro($snapshot['grupo_nome'] ?? 'Grupo econômico'));
+            $form->addContent([$intro]);
+            $form->addContent([new TLabel('Escolha um dos representantes registrados no cálculo e justifique a decisão. A confirmação autoriza a comissão desta nota.')]);
+
+            $opcoes = [];
+            $tabela = new TElement('table');
+            $tabela->class = 'table table-condensed table-bordered';
+            $tabela->add('<caption>Candidatos registrados no cálculo da nota</caption><thead><tr><th scope="col">Representante</th><th scope="col">Cliente de origem</th><th scope="col">Regra</th></tr></thead>');
+            foreach ($candidatos as $candidato) {
+                if (!is_array($candidato)) {
+                    throw new DomainException('O histórico desta nota está incompleto. Atualize a listagem e tente novamente.');
+                }
+                $repId = self::idResolucao($candidato['representante_id'] ?? null);
+                $nome = is_string($candidato['representante_nome'] ?? null) ? $candidato['representante_nome'] : 'Representante ' . $repId;
+                $origem = is_string($candidato['origem_nome'] ?? null) ? $candidato['origem_nome'] : 'Origem não informada';
+                $opcoes[$repId] = isset($opcoes[$repId]) ? $opcoes[$repId] . '; ' . $origem : $nome . ' — ' . $origem;
+                $regra = 'Não informada';
+                if (is_numeric($candidato['valor_regra'] ?? null)) {
+                    $valor = number_format((float) $candidato['valor_regra'], 2, ',', '.');
+                    $regra = ($candidato['tipo_comissao'] ?? '') === 'P' ? $valor . '%' : 'R$ ' . $valor;
+                }
+                $linha = new TElement('tr');
+                foreach ([$nome, $origem, $regra] as $texto) {
+                    $linha->add(TElement::tag('td', self::textoSeguro($texto)));
+                }
+                $tabela->add($linha);
+            }
+            $rolagem = new TElement('div');
+            $rolagem->class = 'table-responsive';
+            $rolagem->add($tabela);
+            $form->addContent([$rolagem]);
+
+            $representante = new TCombo('resolucao_representante_id');
+            $representante->addItems($opcoes);
+            $representante->setSize('100%');
+            $representante->addValidation('Representante', new TRequiredValidator());
+            $justificativa = new TText('resolucao_justificativa');
+            $justificativa->setSize('100%', 110);
+            $justificativa->setProperty('maxlength', '2000');
+            $justificativa->addValidation('Justificativa', new TRequiredValidator());
+            $rotuloRep = new TLabel('Representante');
+            $rotuloRep->setProperty('for', $representante->getId());
+            $rotuloJustificativa = new TLabel('Justificativa (10 a 2.000 caracteres)');
+            $rotuloJustificativa->setProperty('for', $justificativa->getId());
+            $form->addFields([$rotuloRep, $representante]);
+            $form->addFields([$rotuloJustificativa, $justificativa]);
+            $token = bin2hex(random_bytes(32));
+            $csrf = new THidden('resolucao_grupo_token');
+            $csrf->setValue($token);
+            $form->addFields([$csrf]);
+            TSession::setValue('comissao_grupo_resolucao_' . $token, [
+                'nota_id' => $notaId, 'window' => $window->getId(),
+                'snapshot' => hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR)), 'criado_em' => time(),
+            ]);
+            $form->addAction('Confirmar representante e comissão', new TAction([self::class, 'onSalvarResolucaoGrupo'], ['static' => 1]), 'fas:check #ffffff')->addStyleClass('btn-primary');
+            $window->add($form);
+            $window->show();
+        } catch (DomainException $e) {
+            if ($aberta) { TTransaction::rollback(); }
+            new TMessage('error', $e->getMessage());
+        } catch (Throwable $e) {
+            if ($aberta) { TTransaction::rollback(); }
+            error_log('Falha ao abrir resolução de comissão por grupo: ' . get_class($e));
+            new TMessage('error', 'Não foi possível abrir a resolução. Atualize a listagem e tente novamente.');
+        }
+    }
+
+    public static function onSalvarResolucaoGrupo($param = null)
+    {
+        if (!self::podeResolverGrupo()) {
+            new TMessage('error', 'Você não tem permissão para resolver conflitos de grupo.');
+            return;
+        }
+        $aberta = false;
+        try {
+            $token = $_POST['resolucao_grupo_token'] ?? null;
+            if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !is_string($token) || !preg_match('/^[a-f0-9]{64}$/D', $token)) {
+                throw new DomainException('Abra novamente a resolução para confirmar a comissão.');
+            }
+            $sessao = TSession::getValue('comissao_grupo_resolucao_' . $token);
+            if (!is_array($sessao) || time() - ($sessao['criado_em'] ?? 0) > 1800) {
+                throw new DomainException('A resolução expirou. Abra novamente o formulário.');
+            }
+            $repId = self::idResolucao($_POST['resolucao_representante_id'] ?? null);
+            $justificativa = $_POST['resolucao_justificativa'] ?? null;
+            if (!is_string($justificativa) || mb_strlen(trim($justificativa)) < 10 || mb_strlen(trim($justificativa)) > 2000) {
+                throw new DomainException('Informe uma justificativa de 10 a 2.000 caracteres.');
+            }
+            $notaId = self::idResolucao($sessao['nota_id'] ?? null);
+            TTransaction::open(self::$database);
+            $aberta = true;
+            $nota = new ViewComissaoRepres($notaId);
+            $candidatos = self::candidatosResolucao($nota);
+            $atual = hash('sha256', json_encode(self::snapshotGrupo($nota), JSON_THROW_ON_ERROR));
+            if (!hash_equals((string) ($sessao['snapshot'] ?? ''), $atual)) {
+                throw new DomainException('O cálculo da nota mudou. Reabra a resolução para conferir os candidatos.');
+            }
+            $permitido = false;
+            foreach ($candidatos as $candidato) {
+                if (is_array($candidato) && self::idResolucao($candidato['representante_id'] ?? null) === $repId) {
+                    $permitido = true;
+                }
+            }
+            if (!$permitido) {
+                throw new DomainException('Escolha um dos representantes registrados no cálculo desta nota.');
+            }
+            TTransaction::close();
+            $aberta = false;
+            $resultado = SigissWebService::confirmarComissaoManualNota($notaId, $repId, trim($justificativa), (int) TSession::getValue('userid'));
+            if (($resultado['status'] ?? '') !== 'success') {
+                throw new DomainException('Não foi possível confirmar esta resolução. Atualize a listagem e tente novamente.');
+            }
+            TSession::setValue('comissao_grupo_resolucao_' . $token, null);
+            TWindow::closeWindow($sessao['window']);
+            TApplication::loadPage(self::class, 'onShow');
+            new TMessage('info', 'Representante definido e comissão confirmada.');
+        } catch (DomainException $e) {
+            if ($aberta) { TTransaction::rollback(); }
+            new TMessage('error', $e->getMessage());
+        } catch (Throwable $e) {
+            if ($aberta) { TTransaction::rollback(); }
+            error_log('Falha ao resolver comissão por grupo: ' . get_class($e));
+            new TMessage('error', 'Não foi possível salvar a resolução. Seus dados continuam no formulário; tente novamente.');
+        }
     }
 
     public static function canCancelar($object)

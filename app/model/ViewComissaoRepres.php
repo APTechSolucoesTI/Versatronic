@@ -25,6 +25,7 @@ class ViewComissaoRepres extends TRecord
         parent::addAttribute('tem_comissao');
         parent::addAttribute('comissao');
         parent::addAttribute('representante');
+        parent::addAttribute('comissao_grupo');
             
     }
 

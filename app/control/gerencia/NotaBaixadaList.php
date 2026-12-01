@@ -704,6 +704,16 @@ class NotaBaixadaList extends TPage
                     if (count($erros) > 0) {
                         throw new Exception("Erro ao processar nota {$numero}: ".implode(', ',$erros));
                     } else {
+                        $resultadoOs = SigissWebService::atualizarDataEmissaoOsNotaBaixada();
+                        $dataNota = strtotime((string) $nota->data_emissao);
+                        $resultadoComissao = ['status' => 'error'];
+                        if ($dataNota !== false) {
+                            $dataEmissao = date('Y-m-d', $dataNota);
+                            $resultadoComissao = SigissWebService::atualizarComissaoNotasBaixadasPorPeriodo($dataEmissao, $dataEmissao, true, (int) $nota->id);
+                        }
+                        if ($resultadoOs['status'] === 'error' || $resultadoComissao['status'] === 'error') {
+                            new TMessage('warning', "A nota {$numero} foi autorizada. Confira o processamento da comissão na Gerência.");
+                        }
                         TToast::show("success", "Nota {$numero} processada com sucesso!", "topRight", "fas:check-circle");
                     }
                 }

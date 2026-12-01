@@ -78,7 +78,9 @@ class SigissWebService
 
                 $resultComissao = self::atualizarComissaoNotasBaixadasPorPeriodo(
                     $dataEmissao,
-                    $dataEmissao
+                    $dataEmissao,
+                    true,
+                    (int) $notaGerada->id
                 );
 
                 if ($resultComissao['status'] === 'error') {
@@ -500,10 +502,11 @@ class SigissWebService
             $mensagem .= match ($statusComissao) {
                 'S' => ' Comissão calculada.',
                 'N' => ' A nota ficou sem comissão pelas regras do sistema.',
+                'G' => ' A comissão aguarda decisão da Gerência por conflito de grupo econômico.',
                 'C', 'P' => ' O status anterior da comissão foi preservado.',
                 default => ' A comissão ficou pendente. Confira o rateio da nota na TOTVS.',
             };
-            return ['status' => empty($statusComissao) ? 'warning' : 'success', 'mensagem' => $mensagem];
+            return ['status' => empty($statusComissao) || $statusComissao === 'G' ? 'warning' : 'success', 'mensagem' => $mensagem];
         } finally {
             TTransaction::rollback();
             unset($bloqueio);
@@ -1484,6 +1487,7 @@ class SigissWebService
                     AND tem_comissao IS DISTINCT FROM 'N'
                     AND tem_comissao IS DISTINCT FROM 'S'
                     AND tem_comissao IS DISTINCT FROM 'P'
+                    AND tem_comissao IS DISTINCT FROM 'G'
                     AND data_emissao::date BETWEEN :data_inicial AND :data_final
                     {$filtroNota}
                     AND (
@@ -1507,6 +1511,7 @@ class SigissWebService
                 SELECT
                     nb.id AS nota_id,
                     nb.numero,
+                    nb.coligada_id,
                     nb.documento,
                     nb.valor_total,
                     nb.data_emissao_os::date + 2 AS data_base
@@ -1517,329 +1522,26 @@ class SigissWebService
                 AND nb.tem_comissao IS DISTINCT FROM 'P'
                 AND nb.tem_comissao IS DISTINCT FROM 'N'
                 AND nb.tem_comissao IS DISTINCT FROM 'S'
+                AND nb.tem_comissao IS DISTINCT FROM 'G'
+                AND nb.comissao_grupo IS NULL
                 AND nb.data_emissao::date BETWEEN :data_inicial AND :data_final
                 {$filtroNota}
-            ),
-
-            base AS (
-                SELECT
-                    n.nota_id,
-                    n.numero,
-                    n.documento,
-                    n.valor_total,
-                    n.data_base,
-
-                    p.id AS pessoa_id,
-                    p.categoria_cliente_id,
-                    cc.nome AS categoria,
-
-                    comp.representante_id
-
-                FROM notas n
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        p.*
-                    FROM pessoa p
-                    WHERE regexp_replace(
-                            COALESCE(p.cpf_cnpj, ''),
-                            '[^0-9]',
-                            '',
-                            'g'
-                        ) = regexp_replace(
-                            COALESCE(n.documento, ''),
-                            '[^0-9]',
-                            '',
-                            'g'
-                        )
-                    AND p.deleted_at IS NULL
-                    ORDER BY p.id DESC
-                    LIMIT 1
-                ) p ON true
-
-                LEFT JOIN categoria_cliente cc
-                    ON cc.id = p.categoria_cliente_id
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        c.representante_id
-                    FROM complemento c
-                    WHERE c.pessoa_id = p.id
-                    AND c.deleted_at IS NULL
-                    AND c.representante_id IS NOT NULL
-                    ORDER BY
-                        c.created_at DESC NULLS LAST,
-                        c.id DESC
-                    LIMIT 1
-                ) comp ON true
-            ),
-
-            regras AS (
-                SELECT
-                    b.*,
-
-                    pr1.regras_tipo_atividade_id AS regra_tipo1_id,
-                    pr1.dias AS dias_tipo1,
-
-                    pr2.regras_tipo_atividade_id AS regra_tipo2_id,
-                    pr2.dias AS dias_tipo2,
-                    COALESCE(pr2.ambos, 'N') AS ambos_tipo2
-
-                FROM base b
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        pa.regras_tipo_atividade_id,
-                        pa.dias
-                    FROM prazo_atividade pa
-                    INNER JOIN regras_tipo_atividade rta
-                        ON rta.id = pa.regras_tipo_atividade_id
-                    WHERE pa.categoria_cliente_id = b.categoria_cliente_id
-                    AND rta.tipo = 1
-                    ORDER BY pa.id DESC
-                    LIMIT 1
-                ) pr1 ON true
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        pa.regras_tipo_atividade_id,
-                        pa.dias,
-                        pa.ambos
-                    FROM prazo_atividade pa
-                    INNER JOIN regras_tipo_atividade rta
-                        ON rta.id = pa.regras_tipo_atividade_id
-                    WHERE pa.categoria_cliente_id = b.categoria_cliente_id
-                    AND rta.tipo = 2
-                    ORDER BY pa.id DESC
-                    LIMIT 1
-                ) pr2 ON true
-            ),
-
-            atividades AS (
-                SELECT
-                    r.*,
-
-                    ult1.ultima_atividade AS ultima_tipo1,
-                    ult2.ultima_atividade AS ultima_tipo2,
-                    ult_tipo1_real.ultima_atividade AS ultima_tipo1_real
-
-                FROM regras r
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        MAX(ia.horario_final) AS ultima_atividade
-                    FROM interacao i
-                    INNER JOIN interacao_atividade ia
-                        ON ia.interacao_id = i.id
-                    INNER JOIN tipo_atividade ta
-                        ON ta.id = ia.tipo_atividade_id
-                    WHERE i.cliente_id = r.pessoa_id
-                    AND ia.estado_atividade_id = 2
-                    AND ia.horario_final IS NOT NULL
-                    AND ia.horario_final::date <= r.data_base
-                    AND ta.regras_tipo_atividade_id = r.regra_tipo1_id
-                ) ult1 ON true
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        MAX(ia.horario_final) AS ultima_atividade
-                    FROM interacao i
-                    INNER JOIN interacao_atividade ia
-                        ON ia.interacao_id = i.id
-                    INNER JOIN tipo_atividade ta
-                        ON ta.id = ia.tipo_atividade_id
-                    WHERE i.cliente_id = r.pessoa_id
-                    AND ia.estado_atividade_id = 2
-                    AND ia.horario_final IS NOT NULL
-                    AND ia.horario_final::date <= r.data_base
-                    AND ta.regras_tipo_atividade_id = r.regra_tipo2_id
-                ) ult2 ON true
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        MAX(ia.horario_final) AS ultima_atividade
-                    FROM interacao i
-                    INNER JOIN interacao_atividade ia
-                        ON ia.interacao_id = i.id
-                    INNER JOIN tipo_atividade ta
-                        ON ta.id = ia.tipo_atividade_id
-                    INNER JOIN regras_tipo_atividade rta
-                        ON rta.id = ta.regras_tipo_atividade_id
-                    WHERE i.cliente_id = r.pessoa_id
-                    AND ia.estado_atividade_id = 2
-                    AND ia.horario_final IS NOT NULL
-                    AND ia.horario_final::date <= r.data_base
-                    AND rta.tipo = 1
-                ) ult_tipo1_real ON true
-            ),
-
-            prazos AS (
-                SELECT
-                    a.*,
-
-                    CASE
-                        WHEN a.pessoa_id IS NULL THEN 0
-                        WHEN a.categoria_cliente_id IS NULL THEN 9999
-
-                        WHEN a.categoria IN ('D', 'E')
-                        AND a.dias_tipo2 IS NULL
-                        THEN 9999
-
-                        WHEN a.categoria IN ('D', 'E')
-                        AND a.ultima_tipo1_real IS NULL
-                        THEN 0
-
-                        WHEN a.categoria IN ('D', 'E') THEN
-                            GREATEST(
-                                a.dias_tipo2
-                                - (
-                                    a.data_base
-                                    - a.ultima_tipo1_real::date
-                                ),
-                                0
-                            )
-
-                        WHEN a.regra_tipo1_id IS NULL THEN 9999
-                        WHEN a.ultima_tipo1 IS NULL THEN 0
-
-                        ELSE
-                            GREATEST(
-                                a.dias_tipo1
-                                - (
-                                    a.data_base
-                                    - a.ultima_tipo1::date
-                                ),
-                                0
-                            )
-                    END AS tipo1,
-
-                    CASE
-                        WHEN a.pessoa_id IS NULL THEN 0
-                        WHEN a.categoria_cliente_id IS NULL THEN 9999
-                        WHEN a.regra_tipo2_id IS NULL THEN 9999
-
-                        /*
-                        * Se o cadastro do Contato estiver com ambos = S,
-                        * usa a atividade mais recente entre Física e Contato.
-                        *
-                        * A atividade Física não precisa possuir um prazo próprio
-                        * cadastrado. Os dias utilizados serão os dias do Contato.
-                        */
-                        WHEN COALESCE(a.ambos_tipo2, 'N') = 'S' THEN
-                            CASE
-                                WHEN a.ultima_tipo1_real IS NULL
-                                AND a.ultima_tipo2 IS NULL
-                                THEN 0
-
-                                ELSE
-                                    GREATEST(
-                                        a.dias_tipo2
-                                        - (
-                                            a.data_base
-                                            - GREATEST(
-                                                a.ultima_tipo1_real,
-                                                a.ultima_tipo2
-                                            )::date
-                                        ),
-                                        0
-                                    )
-                            END
-
-                        /*
-                        * Se ambos = N, somente uma atividade de Contato
-                        * renova o prazo do Contato.
-                        */
-                        WHEN a.ultima_tipo2 IS NULL THEN 0
-
-                        ELSE
-                            GREATEST(
-                                a.dias_tipo2
-                                - (
-                                    a.data_base
-                                    - a.ultima_tipo2::date
-                                ),
-                                0
-                            )
-                    END AS tipo2
-
-                FROM atividades a
-            ),
-
-            status_cliente AS (
-                SELECT
-                    p.*,
-
-                    CASE
-                        WHEN p.pessoa_id IS NULL THEN false
-
-                        WHEN p.categoria IN ('D', 'E')
-                        AND (
-                                p.tipo1 > 0
-                                OR p.tipo2 > 0
-                            )
-                        THEN true
-
-                        WHEN p.tipo1 = 9999
-                        AND p.tipo2 = 9999
-                        THEN false
-
-                        WHEN (
-                                p.tipo1 > 0
-                                OR p.tipo1 = 9999
-                            )
-                        AND (
-                                p.tipo2 > 0
-                                OR p.tipo2 = 9999
-                            )
-                        THEN true
-
-                        ELSE false
-                    END AS cliente_ativo
-
-                FROM prazos p
+                FOR UPDATE OF nb
             ),
 
             regras_comissao AS (
-                SELECT
-                    s.*,
-
-                    COALESCE(
-                        exc.tipo_comissao,
-                        cr.tipo_comissao
-                    ) AS tipo_comissao_final,
-
-                    COALESCE(
-                        exc.valor,
-                        cr.valor
-                    ) AS valor_comissao_regra
-
-                FROM status_cliente s
-
+                SELECT n.nota_id, n.valor_total, regra.*
+                FROM notas n
                 LEFT JOIN LATERAL (
-                    SELECT
-                        e.id,
-                        e.tipo_comissao,
-                        e.valor
-                    FROM comissao_repres_excecao e
-                    WHERE e.pessoa_id = s.pessoa_id
-                    AND e.representante_id = s.representante_id
-                    AND e.deleted_at IS NULL
-                    AND e.ativo = 'S'
-                    ORDER BY e.id DESC
+                    SELECT p.id
+                    FROM pessoa p
+                    WHERE regexp_replace(COALESCE(p.cpf_cnpj, ''), '[^0-9]', '', 'g') =
+                          regexp_replace(COALESCE(n.documento, ''), '[^0-9]', '', 'g')
+                      AND p.deleted_at IS NULL
+                    ORDER BY p.id DESC
                     LIMIT 1
-                ) exc ON true
-
-                LEFT JOIN LATERAL (
-                    SELECT
-                        c.id,
-                        c.tipo_comissao,
-                        c.valor
-                    FROM comissao_repres c
-                    WHERE c.representante_id = s.representante_id
-                    AND c.deleted_at IS NULL
-                    ORDER BY c.id DESC
-                    LIMIT 1
-                ) cr ON true
+                ) p ON true
+                CROSS JOIN LATERAL public.resolver_comissao_cliente(p.id, n.data_base, n.coligada_id IN (1, 2)) regra
             ),
 
             calculo AS (
@@ -1877,6 +1579,7 @@ class SigissWebService
 
                 SET tem_comissao =
                     CASE
+                        WHEN c.comissao_grupo->>'modo' = 'conflito' THEN 'G'
                         WHEN c.cliente_ativo = true
                         AND c.tipo_comissao_final IS NOT NULL
                         THEN 'S'
@@ -1884,7 +1587,8 @@ class SigissWebService
                         ELSE 'N'
                     END,
 
-                    comissao = c.comissao_calculada
+                    comissao = c.comissao_calculada,
+                    comissao_grupo = c.comissao_grupo
 
                 FROM calculo c
 
@@ -1894,6 +1598,7 @@ class SigissWebService
                     nb.id,
                     nb.tem_comissao,
                     nb.comissao,
+                    nb.comissao_grupo,
                     c.cliente_ativo,
                     c.pessoa_id,
                     c.representante_id,
@@ -1910,6 +1615,8 @@ class SigissWebService
                 COUNT(*) FILTER (
                     WHERE tem_comissao = 'N'
                 ) AS sem_comissao,
+                COUNT(*) FILTER (WHERE tem_comissao = 'G') AS conflitos_grupo,
+                COALESCE(jsonb_agg(id) FILTER (WHERE comissao_grupo IS NOT NULL AND tem_comissao <> 'G'), '[]'::jsonb) AS grupos_novos,
 
                 COUNT(*) FILTER (
                     WHERE pessoa_id IS NULL
@@ -1942,9 +1649,12 @@ class SigissWebService
 
             $resumo = $stmt->fetch(PDO::FETCH_OBJ);
 
+            $gruposNovos = json_decode($resumo->grupos_novos, true, 512, JSON_THROW_ON_ERROR);
+            $centroCusto = self::atualizarCentroCustoNotasBaixadasPorPeriodo($dataInicial, $dataFinal, $notaId, $gruposNovos, $conn);
+            if ($centroCusto['status'] !== 'success') {
+                throw new Exception('Falha ao atualizar os centros de custo: ' . $centroCusto['mensagem']);
+            }
             TTransaction::close();
-
-            $centroCusto = self::atualizarCentroCustoNotasBaixadasPorPeriodo($dataInicial, $dataFinal, $notaId);
 
             $mensagemCentroCusto = '';
 
@@ -1967,6 +1677,7 @@ class SigissWebService
                     '<br>Processadas: ' . (int) $resumo->processadas .
                     '<br>Com comissão: ' . (int) $resumo->com_comissao .
                     '<br>Sem comissão: ' . (int) $resumo->sem_comissao .
+                    '<br>Conflitos de grupo para a Gerência: ' . (int) $resumo->conflitos_grupo .
                     '<br>Cliente não encontrado: ' . (int) $resumo->cliente_nao_encontrado .
                     '<br>Sem representante: ' . (int) $resumo->sem_representante .
                     '<br>Ativas sem regra de comissão: ' . (int) $resumo->ativas_sem_regra_comissao .
@@ -1995,12 +1706,14 @@ class SigissWebService
         }
     }
 
-    public static function atualizarCentroCustoNotasBaixadasPorPeriodo($dataInicial, $dataFinal, ?int $notaId = null)
+    public static function atualizarCentroCustoNotasBaixadasPorPeriodo($dataInicial, $dataFinal, ?int $notaId = null, array $gruposNovos = [], ?PDO $connComissao = null)
     {
         try {
             $dataInicial = self::normalizarDataFiltroComissao($dataInicial);
             $dataFinal   = self::normalizarDataFiltroComissao($dataFinal);
             $filtroNota = $notaId === null ? '' : 'AND nb.id = :nota_id';
+            $filtroGrupo = 'AND (nb.comissao_grupo IS NULL OR nb.id = ANY(CAST(:grupos_novos AS integer[])))';
+            $idsGruposNovos = '{' . implode(',', array_map('intval', $gruposNovos)) . '}';
 
             if ($dataInicial > $dataFinal) {
                 throw new Exception('A data inicial não pode ser maior que a data final.');
@@ -2064,8 +1777,7 @@ class SigissWebService
             /*
             * 2) Joga os dados em uma tabela temporária no MiniCRM
             */
-            TTransaction::open(self::$dbAp);
-            $connAp = TTransaction::get();
+            $connAp = $connComissao ?? TTransaction::open(self::$dbAp);
 
             $connAp->exec("
                 CREATE TEMP TABLE tmp_rateio_cc_totvs (
@@ -2149,6 +1861,7 @@ class SigissWebService
                 WHERE nb.id = ccn.nota_baixada_id
                 AND nb.data_emissao::date BETWEEN :data_inicial AND :data_final
                 {$filtroNota}
+                {$filtroGrupo}
                 AND nb.tem_comissao IS DISTINCT FROM 'C'
                 AND nb.tem_comissao IS DISTINCT FROM 'P'
 
@@ -2157,6 +1870,7 @@ class SigissWebService
 
             $stmtDelete->bindValue(':data_inicial', $dataInicial);
             $stmtDelete->bindValue(':data_final', $dataFinal);
+            $stmtDelete->bindValue(':grupos_novos', $idsGruposNovos);
             if ($notaId !== null) {
                 $stmtDelete->bindValue(':nota_id', $notaId, PDO::PARAM_INT);
             }
@@ -2216,6 +1930,7 @@ class SigissWebService
                 AND nb.numero = r.numero
                 AND nb.data_emissao::date BETWEEN :data_inicial AND :data_final
                 {$filtroNota}
+                {$filtroGrupo}
                 AND nb.tem_comissao IS DISTINCT FROM 'C'
                 AND nb.tem_comissao IS DISTINCT FROM 'P'
                 
@@ -2227,6 +1942,7 @@ class SigissWebService
 
             $stmtInsert->bindValue(':data_inicial', $dataInicial);
             $stmtInsert->bindValue(':data_final', $dataFinal);
+            $stmtInsert->bindValue(':grupos_novos', $idsGruposNovos);
             if ($notaId !== null) {
                 $stmtInsert->bindValue(':nota_id', $notaId, PDO::PARAM_INT);
             }
@@ -2243,10 +1959,11 @@ class SigissWebService
             $stmtSemCentroCusto = $connAp->prepare("
                 UPDATE nota_baixada nb
                 SET
-                    tem_comissao = NULL,
+                    tem_comissao = CASE WHEN nb.comissao_grupo IS NULL THEN NULL ELSE 'N' END,
                     comissao = 0
                 WHERE nb.data_emissao::date BETWEEN :data_inicial AND :data_final
                 {$filtroNota}
+                {$filtroGrupo}
                 AND nb.coligada_id IN (1, 2)
                 AND nb.nota_status_id = 1
 
@@ -2273,6 +1990,7 @@ class SigissWebService
 
             $stmtSemCentroCusto->bindValue(':data_inicial', $dataInicial);
             $stmtSemCentroCusto->bindValue(':data_final', $dataFinal);
+            $stmtSemCentroCusto->bindValue(':grupos_novos', $idsGruposNovos);
             if ($notaId !== null) {
                 $stmtSemCentroCusto->bindValue(':nota_id', $notaId, PDO::PARAM_INT);
             }
@@ -2280,7 +1998,9 @@ class SigissWebService
 
             $notasSemCentroCusto = $stmtSemCentroCusto->rowCount();
 
-            TTransaction::close();
+            if ($connComissao === null) {
+                TTransaction::close();
+            }
 
             return [
                 'status' => 'success',
@@ -2294,7 +2014,9 @@ class SigissWebService
 
         } catch (Exception $e) {
             try {
-                TTransaction::rollback();
+                if ($connComissao === null || TTransaction::getDatabase() === self::$dbRm) {
+                    TTransaction::rollback();
+                }
             } catch (Exception $ignore) {}
 
             LogCrontab::registrarLog(
@@ -2312,9 +2034,80 @@ class SigissWebService
         }
     }
 
-    public static function confirmarComissaoManualNota($notaId)
+    private static function resolverConflitoComissaoGrupo(int $notaId, int $representanteId, string $justificativa, int $usuarioId): array
+    {
+        $justificativa = trim(strip_tags($justificativa));
+        if ($notaId <= 0 || $representanteId <= 0 || $usuarioId <= 0 || $justificativa === '') {
+            throw new DomainException('Selecione o representante e informe a justificativa da decisão.');
+        }
+
+        TTransaction::open(self::$dbAp);
+        $conn = TTransaction::get();
+        $consulta = $conn->prepare("
+            SELECT id, data_emissao, tem_comissao, nota_status_id, coligada_id, comissao_grupo
+            FROM nota_baixada WHERE id = :id FOR UPDATE
+        ");
+        $consulta->execute([':id' => $notaId]);
+        $nota = $consulta->fetch(PDO::FETCH_OBJ);
+        if (!$nota || $nota->tem_comissao !== 'G' || (int) $nota->nota_status_id !== (int) NotaStatus::AUTORIZADA
+            || !in_array((int) $nota->coligada_id, [1, 2], true)) {
+            throw new DomainException('A nota não está mais aguardando decisão de comissão.');
+        }
+
+        $snapshot = json_decode($nota->comissao_grupo ?? '', true, 512, JSON_THROW_ON_ERROR);
+        $candidatos = array_column($snapshot['candidatos'] ?? [], null, 'representante_id');
+        $candidato = $candidatos[$representanteId] ?? null;
+        if (($snapshot['modo'] ?? null) !== 'conflito' || !$candidato
+            || !in_array($candidato['tipo_comissao'], ['P', 'V'], true) || !is_numeric($candidato['valor_regra'])) {
+            throw new DomainException('Selecione um representante elegível registrado para esta nota.');
+        }
+
+        $snapshot = array_replace($snapshot, $candidato, [
+            'modo' => 'grupo',
+            'resolvido_por' => $usuarioId,
+            'resolvido_em' => date(DATE_ATOM),
+        ]);
+        $atualizar = $conn->prepare("
+            UPDATE nota_baixada
+            SET tem_comissao = 'S',
+                comissao_grupo = CAST(:atribuicao AS jsonb),
+                comissao = ROUND(CASE WHEN :tipo = 'P'
+                    THEN COALESCE(valor_total, 0)::numeric * CAST(:percentual AS numeric) / 100
+                    ELSE CAST(:valor_fixo AS numeric) END, 2)
+            WHERE id = :id
+            RETURNING comissao
+        ");
+        $atualizar->execute([
+            ':atribuicao' => json_encode($snapshot, JSON_THROW_ON_ERROR),
+            ':tipo' => $candidato['tipo_comissao'],
+            ':percentual' => $candidato['valor_regra'],
+            ':valor_fixo' => $candidato['valor_regra'],
+            ':id' => $notaId,
+        ]);
+        $valor = (float) $atualizar->fetchColumn();
+        $data = (new DateTimeImmutable((string) $nota->data_emissao))->format('Y-m-d');
+        $rateio = self::atualizarCentroCustoNotasBaixadasPorPeriodo($data, $data, $notaId, [$notaId], $conn);
+        if ($rateio['status'] !== 'success') {
+            throw new DomainException('Não foi possível calcular o rateio desta nota. Tente novamente.');
+        }
+        $consulta->execute([':id' => $notaId]);
+        if ($consulta->fetch(PDO::FETCH_OBJ)->tem_comissao !== 'S') {
+            throw new DomainException('A nota não tem um centro de custo válido para comissão.');
+        }
+
+        $historico = $conn->prepare('INSERT INTO controle_nota (nota_baixada_id, created_by, created_at, obs) VALUES (?, ?, CURRENT_TIMESTAMP, ?)');
+        $historico->execute([$notaId, $usuarioId, $justificativa]);
+        TTransaction::close();
+
+        return ['status' => 'success', 'comissao' => $valor];
+    }
+
+    public static function confirmarComissaoManualNota($notaId, ?int $representanteId = null, string $justificativa = '', int $usuarioId = 0)
     {
         try {
+            if ($representanteId !== null) {
+                return self::resolverConflitoComissaoGrupo((int) $notaId, $representanteId, $justificativa, $usuarioId);
+            }
             /*
             * 1) Busca nota + pessoa + representante + regra de comissão
             *
@@ -2333,10 +2126,14 @@ class SigissWebService
                     nb.coligada_id,
                     nb.documento,
                     nb.valor_total,
+                    nb.tem_comissao,
+                    nb.comissao_grupo,
 
                     p.id AS pessoa_id,
+                    p.razao_social AS cliente_faturado,
 
                     comp.representante_id,
+                    rep.razao_social AS representante_nome,
 
                     COALESCE(
                         exc.tipo_comissao,
@@ -2352,7 +2149,7 @@ class SigissWebService
 
                 LEFT JOIN LATERAL (
                     SELECT
-                        p.id
+                        p.id, p.razao_social
                     FROM pessoa p
                     WHERE regexp_replace(
                             COALESCE(p.cpf_cnpj, ''),
@@ -2382,6 +2179,8 @@ class SigissWebService
                         c.id DESC
                     LIMIT 1
                 ) comp ON true
+
+                LEFT JOIN representante rep ON rep.id = comp.representante_id
 
                 LEFT JOIN LATERAL (
                     SELECT
@@ -2420,6 +2219,31 @@ class SigissWebService
 
             if (!$nota) {
                 throw new Exception('Nota não encontrada.');
+            }
+
+            if ($nota->tem_comissao === 'G') {
+                throw new DomainException('Resolva o conflito na tela de Comissão de Representantes.');
+            }
+            $grupoAtual = $nota->comissao_grupo;
+            $grupoConfirmado = null;
+            if ($grupoAtual !== null && $nota->tem_comissao !== 'N') {
+                throw new DomainException('A comissão desta nota já possui uma decisão de grupo registrada.');
+            }
+            if ($grupoAtual !== null) {
+                $grupoConfirmado = json_decode($grupoAtual, true, 512, JSON_THROW_ON_ERROR);
+                if (!empty($grupoConfirmado['representante_id'])) {
+                    $nota->representante_id = $grupoConfirmado['representante_id'];
+                    $nota->tipo_comissao = $grupoConfirmado['tipo_comissao'];
+                    $nota->valor_regra = $grupoConfirmado['valor_regra'];
+                } else {
+                    $grupoConfirmado = array_replace($grupoConfirmado, [
+                        'modo' => 'individual', 'origem_pessoa_id' => $nota->pessoa_id,
+                        'origem_nome' => $nota->cliente_faturado, 'representante_id' => $nota->representante_id,
+                        'representante_nome' => $nota->representante_nome,
+                        'tipo_comissao' => $nota->tipo_comissao, 'valor_regra' => $nota->valor_regra,
+                    ]);
+                }
+                $grupoConfirmado['confirmacao_manual'] = true;
             }
 
             if (!$nota->pessoa_id) {
@@ -2522,14 +2346,22 @@ class SigissWebService
             $stmtUpdate = $conn->prepare("
                 UPDATE nota_baixada
                 SET tem_comissao = 'S',
-                    comissao = :comissao
+                    comissao = :comissao,
+                    comissao_grupo = CAST(:grupo_confirmado AS jsonb)
                 WHERE id = :nota_id
+                  AND comissao_grupo IS NOT DISTINCT FROM CAST(:grupo_atual AS jsonb)
+                  AND (comissao_grupo IS NULL OR (tem_comissao = 'N' AND nota_status_id = 1))
             ");
 
             $stmtUpdate->execute([
                 ':comissao' => $comissao,
-                ':nota_id'  => $notaId
+                ':nota_id'  => $notaId,
+                ':grupo_atual' => $grupoAtual,
+                ':grupo_confirmado' => $grupoConfirmado === null ? null : json_encode($grupoConfirmado, JSON_THROW_ON_ERROR),
             ]);
+            if ($stmtUpdate->rowCount() !== 1) {
+                throw new DomainException('A comissão desta nota foi alterada durante a confirmação.');
+            }
 
             /*
             * Limpa somente o rateio desta nota.
@@ -2569,8 +2401,8 @@ class SigissWebService
                 )
             ");
 
-           foreach ($rateios as $rateio) {
-
+            $rateiosSalvos = 0;
+            foreach ($rateios as $rateio) {
                 $codcusto = trim((string) $rateio->codcusto);
 
                 if (!in_array($codcusto, self::CENTROS_CUSTO_COMISSAO, true)) {
@@ -2612,6 +2444,10 @@ class SigissWebService
                     ':valor_centro_custo'    => $valorCentro,
                     ':comissao_centro_custo' => $comissaoCentro
                 ]);
+                $rateiosSalvos++;
+            }
+            if ($grupoConfirmado !== null && $rateiosSalvos === 0) {
+                throw new DomainException('A nota não tem um centro de custo válido para comissão.');
             }
 
             TTransaction::close();

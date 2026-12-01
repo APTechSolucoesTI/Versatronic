@@ -121,7 +121,8 @@ class ControleNotaFormConfirmar extends TWindow
             $stmtNota = $conn->prepare("
                 SELECT
                     id,
-                    tem_comissao
+                    tem_comissao,
+                    comissao_grupo
                 FROM nota_baixada
                 WHERE id = :nota_id
                 FOR UPDATE
@@ -136,6 +137,12 @@ class ControleNotaFormConfirmar extends TWindow
             if (!$nota)
             {
                 throw new Exception('A nota baixada informada não foi encontrada.');
+            }
+            if ($nota['tem_comissao'] === 'G') {
+                throw new DomainException('Resolva o conflito de grupo na tela de Comissão de Representantes.');
+            }
+            if ($nota['comissao_grupo'] !== null && $nota['tem_comissao'] !== 'N') {
+                throw new DomainException('A comissão desta nota já possui uma decisão de grupo registrada.');
             }
 
             $object->store(); // save the object 

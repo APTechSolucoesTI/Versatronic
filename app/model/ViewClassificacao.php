@@ -2,7 +2,7 @@
 
 class ViewClassificacao extends TRecord
 {
-    const TABLENAME  = 'view_classificacao';
+    const TABLENAME  = 'view_classificacao_grupo';
     const PRIMARYKEY = 'id';
     const IDPOLICY   =  'max'; // {max, serial}
 
@@ -26,9 +26,9 @@ class ViewClassificacao extends TRecord
         parent::addAttribute('dentro_prazo_tipo1');
         parent::addAttribute('dentro_prazo_tipo2');
         parent::addAttribute('dentro_prazo_ambos');
+        parent::addAttribute('ativacao_grupo');
             
     }
 
     
 }
-

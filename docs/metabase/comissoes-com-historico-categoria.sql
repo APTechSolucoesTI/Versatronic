@@ -19,6 +19,7 @@ WITH notas_filtradas AS (
         nb.nota_status_id,
         nb.tem_comissao,
         nb.comissao,
+        NULLIF(to_jsonb(nb)->'comissao_grupo', 'null'::jsonb) AS comissao_grupo,
 
         CASE
             WHEN nb.data_emissao_os IS NOT NULL
@@ -99,6 +100,7 @@ WITH notas_filtradas AS (
                 WHEN nb.tem_comissao = 'S' THEN 'Sim'
                 WHEN nb.tem_comissao = 'C' THEN 'Cancelada'
                 WHEN nb.tem_comissao = 'P' THEN 'P'
+                WHEN nb.tem_comissao = 'G' THEN 'Conflito de Grupo Econômico'
                 ELSE 'Não'
             END = {{status}}
         ]]
@@ -1263,7 +1265,8 @@ resultado AS (
                ============================================= */
             a.detalhe_historico_categoria,
             CASE
-                WHEN a.detalhe_historico_categoria IS NOT NULL
+                WHEN a.comissao_grupo IS NULL
+                 AND a.detalhe_historico_categoria IS NOT NULL
                  AND a.categoria_base_confirmada
                  AND a.categoria_base_auditoria_id IS DISTINCT FROM a.categoria_cliente_id::text
                  AND a.controle_nota_id IS NULL
@@ -1280,6 +1283,7 @@ resultado AS (
                CLIENTE ATIVO
                ============================================= */
             CASE
+                WHEN a.comissao_grupo IS NOT NULL THEN NULL
                 WHEN a.cliente_ativo = true THEN
                     'Resultado das atividades: cliente ATIVO.'
 
@@ -1291,6 +1295,14 @@ resultado AS (
                REPRESENTANTE / COMISSÃO
                ============================================= */
             CASE
+                WHEN a.comissao_grupo IS NOT NULL THEN CONCAT_WS(' ',
+                    CONCAT('Grupo Econômico: ', a.comissao_grupo->>'grupo_nome', '.'),
+                    CASE WHEN a.tem_comissao = 'G' THEN 'Aguardando decisão da Gerência sobre o representante.'
+                         WHEN a.comissao_grupo->>'modo' = 'grupo' THEN CONCAT(
+                             'Empresa de origem: ', a.comissao_grupo->>'origem_nome',
+                             '. Representante: ', a.comissao_grupo->>'representante_nome', '.')
+                         WHEN a.comissao_grupo->>'modo' = 'individual' THEN 'Comissão atribuída pelo cliente faturado.'
+                         ELSE 'Nenhum integrante elegível para comissão no cálculo da nota.' END)
                 WHEN a.pessoa_id IS NULL THEN NULL
 
                 WHEN a.representante_id IS NULL THEN
@@ -1352,6 +1364,7 @@ resultado AS (
                Só chama atenção se divergir.
                ============================================= */
             CASE
+                WHEN a.comissao_grupo IS NOT NULL THEN NULL
                 WHEN a.controle_nota_id IS NULL
                  AND a.tem_comissao = 'S'
                  AND a.resultado_regra_atual = 'N'
@@ -1468,6 +1481,7 @@ SELECT
         WHEN r.tem_comissao = 'S' THEN 'Sim'
         WHEN r.tem_comissao = 'C' THEN 'Cancelada'
         WHEN r.tem_comissao = 'P' THEN 'P'
+        WHEN r.tem_comissao = 'G' THEN 'Conflito de Grupo Econômico'
         ELSE 'Não'
     END AS "Tem Comissão?",
 

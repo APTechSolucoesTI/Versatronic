@@ -74,6 +74,8 @@ try {
 
     // Add old audit records, including a different client and non-history fields.
     TTransaction::open('log');
+    // Keep the synthetic timeline deterministic once the calendar reaches the fixture dates.
+    TTransaction::get()->exec("UPDATE system_change_log SET logdate = '2026-11-01 10:00:00'");
     $insert = TTransaction::get()->prepare("INSERT INTO system_change_log
         (id,tablename,pkvalue,columnname,operation,logdate,oldvalue,newvalue,login,class_name,php_sapi)
         VALUES (?, 'pessoa', ?, ?, 'changed', '2026-01-01 10:00:00', '1', ?, '', '', 'cli')");

@@ -22,9 +22,9 @@ try {
         $db->exec('CREATE TABLE ' . $record->getEntity() . ' (' . implode(',', $fields) . ')');
     }
     $db->exec('CREATE TABLE IF NOT EXISTS system_preference (id text PRIMARY KEY,preference text)');
-    $db->exec('CREATE TABLE view_comissao_repres (id integer PRIMARY KEY,coligada_id integer,data_emissao text,data_emissao_os text,codigo_cliente text,fantasia text,categoria_cliente text,numero_nota text,valor numeric,tem_comissao text,comissao numeric,representante text)');
+    $db->exec('CREATE TABLE view_comissao_repres (id integer PRIMARY KEY,coligada_id integer,data_emissao text,data_emissao_os text,codigo_cliente text,fantasia text,categoria_cliente text,numero_nota text,valor numeric,tem_comissao text,comissao numeric,representante text,comissao_grupo text)');
     $db->exec("INSERT INTO coligada (id,nome) VALUES (1,'Teste'); INSERT INTO categoria_cliente (id,codigo,nome) VALUES (1,'06','E')");
-    $insert = $db->prepare("INSERT INTO view_comissao_repres VALUES (?,1,'2026-10-01','2026-10-01','C-TESTE','Cliente teste','E',?,100,'S',3,?)");
+    $insert = $db->prepare("INSERT INTO view_comissao_repres VALUES (?,1,'2026-10-01','2026-10-01','C-TESTE','Cliente teste','E',?,100,'S',3,?,NULL)");
     for ($id=1;$id<=75;$id++) { $insert->execute([$id,'NF'.$id, $id % 2 ? 'Representante A' : 'Representante B']); }
     TTransaction::close();
     $page = new ViewComissaoRepresHeaderList();

@@ -326,7 +326,7 @@ class ViewClassificacaoList extends TPage
                 $texto = 'N/A';
             }
 
-            return '<span style="
+            $status = '<span style="
                 display:inline-block;
                 min-width:80px;
                 padding:2px 8px;
@@ -340,6 +340,24 @@ class ViewClassificacaoList extends TPage
                 box-sizing:border-box;
                 white-space:nowrap;
             ">'.$texto.'</span>';
+            $ativacao = $object->ativacao_grupo ?? null;
+            if (is_string($ativacao)) {
+                $ativacao = json_decode($ativacao, true);
+            } elseif (is_object($ativacao)) {
+                $ativacao = (array) $ativacao;
+            }
+            if ($value !== 'Sim' || !is_array($ativacao) || empty($ativacao['grupo_id'])) {
+                return $status;
+            }
+            $detalhe = 'Ativo por grupo econômico';
+            if (TSession::getValue('logged') && SystemPermission::checkPermission('GrupoEconomicoList')) {
+                $grupo = trim((string) ($ativacao['grupo_nome'] ?? ''));
+                $origem = trim((string) ($ativacao['origem_nome'] ?? ''));
+                if ($grupo !== '') { $detalhe .= ': ' . $grupo; }
+                if ($origem !== '') { $detalhe .= ' · Atividade de ' . $origem; }
+            }
+            return $status . '<div style="margin-top:4px;font-size:12px;line-height:1.3">'
+                . htmlspecialchars($detalhe, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</div>';
 
         });        
 
@@ -1377,4 +1395,3 @@ class ViewClassificacaoList extends TPage
     }
 
 }
-

@@ -76,6 +76,10 @@
         <icon>fas:dollar-sign fa-fw </icon>
         <action>ViewComissaoRepresHeaderList#method=onShow</action>
       </menuitem>
+      <menuitem label="Grupo Econômico">
+        <icon>fas:sitemap fa-fw </icon>
+        <action>GrupoEconomicoList#method=onShow</action>
+      </menuitem>
     </menu>
   </menuitem>
   <!--
