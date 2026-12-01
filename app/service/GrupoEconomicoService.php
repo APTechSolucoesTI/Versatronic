@@ -54,6 +54,58 @@ class GrupoEconomicoService
         return $grupo;
     }
 
+    /** Usa a categoria atual e o mesmo complemento usado na comissão. */
+    public static function avisoDivergencias(array $ids, bool $bloquearComplementos = false): ?string
+    {
+        if (count($ids) < 2) {
+            return null;
+        }
+
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $lock = $bloquearComplementos ? 'FOR SHARE OF c' : '';
+        $query = TTransaction::get()->prepare("SELECT v.rotulo, p.categoria_cliente_id, cc.nome AS categoria,
+                NULLIF(comp.representante_id, 0) AS representante_id, r.razao_social AS representante, r.codigo AS codigo_representante
+            FROM public.pessoa p
+            JOIN public.view_grupo_economico_empresa v ON v.id = p.id
+            LEFT JOIN public.categoria_cliente cc ON cc.id = p.categoria_cliente_id
+            LEFT JOIN LATERAL (
+                SELECT c.representante_id
+                FROM public.complemento c
+                WHERE c.pessoa_id = p.id AND c.deleted_at IS NULL AND c.representante_id IS NOT NULL
+                ORDER BY c.created_at DESC NULLS LAST, c.id DESC
+                LIMIT 1 $lock
+            ) comp ON true
+            LEFT JOIN public.representante r ON r.id = comp.representante_id
+            WHERE p.id IN ($placeholders)
+            ORDER BY p.id");
+        $query->execute($ids);
+        $empresas = $query->fetchAll(PDO::FETCH_ASSOC);
+        $categoriasDiferentes = count(array_unique(array_column($empresas, 'categoria_cliente_id'))) > 1;
+        $representantesDiferentes = count(array_unique(array_column($empresas, 'representante_id'))) > 1;
+        if (!$categoriasDiferentes && !$representantesDiferentes) {
+            return null;
+        }
+
+        $campos = $categoriasDiferentes && $representantesDiferentes ? 'categoria e representante'
+            : ($categoriasDiferentes ? 'categoria' : 'representante');
+        $linhas = ["O grupo tem divergência de $campos. Para salvar, corrija os cadastros ou ajuste as empresas vinculadas."];
+        foreach ($empresas as $empresa) {
+            $detalhes = [$empresa['rotulo']];
+            if ($categoriasDiferentes) {
+                $detalhes[] = $empresa['categoria_cliente_id'] === null ? 'Sem categoria'
+                    : 'Categoria ' . ($empresa['categoria'] ?? '#' . $empresa['categoria_cliente_id']);
+            }
+            if ($representantesDiferentes) {
+                $codigo = $empresa['codigo_representante'];
+                $detalhes[] = $empresa['representante_id'] === null ? 'Sem representante'
+                    : 'Representante ' . ($codigo !== null && $codigo !== '' ? $codigo . ' — ' : '')
+                        . ($empresa['representante'] ?? '#' . $empresa['representante_id']);
+            }
+            $linhas[] = preg_replace('/[\r\n]+/', ' ', implode(' · ', $detalhes));
+        }
+        return implode("\n", $linhas);
+    }
+
     /** Chamada dentro de uma transação do minicrm. */
     public static function salvar($id, $nome, $empresas): int
     {
@@ -79,6 +131,10 @@ class GrupoEconomicoService
         $validos->execute(array_merge($ids, [(int) Grupo::CLIENTE]));
         if (count($validos->fetchAll(PDO::FETCH_COLUMN)) !== count($ids)) {
             throw new DomainException('Uma ou mais empresas selecionadas não são clientes válidos no cadastro.');
+        }
+        $aviso = self::avisoDivergencias($ids, true);
+        if ($aviso !== null) {
+            throw new DomainException($aviso);
         }
         if ($id === null) {
             $query = $db->prepare('INSERT INTO public.grupo_economico (nome) VALUES (?) RETURNING id');

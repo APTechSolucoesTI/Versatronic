@@ -134,9 +134,40 @@ try {
     $db->commit();
     $db->exec(file_get_contents('app/database/migrations/20261201_003_grupo_economico_sem_principal.sql'));
 
+    try {
+        grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Representantes diferentes', [12,13]));
+        throw new RuntimeException('Criação aceitou representantes diferentes.');
+    } catch (DomainException $e) {
+        foreach (['representante', 'Cliente individual ativo', 'Cliente individual inativo', 'Representante A', 'Representante B'] as $trecho) {
+            grupoCheck(str_contains($e->getMessage(), $trecho), 'Aviso de representante inclui ' . $trecho);
+        }
+    }
+    $db->exec("INSERT INTO categoria_cliente (id,codigo,nome) VALUES (5,'05','D'); UPDATE pessoa SET categoria_cliente_id=5 WHERE id=13");
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Duas divergências', [12,13])), 'Criação bloqueia divergência nos dois campos');
+    $db->exec('UPDATE complemento SET representante_id=2 WHERE pessoa_id=13');
+    $avisoCategoria = grupoTransaction(fn()=>GrupoEconomicoService::avisoDivergencias([12,13]));
+    grupoCheck(str_contains($avisoCategoria, '00.000.000/0000-12 — Cliente individual ativo · Categoria E')
+        && str_contains($avisoCategoria, '00.000.000/0000-13 — Cliente individual inativo · Categoria D')
+        && !str_contains($avisoCategoria, 'Representante'), 'Aviso por categoria identifica os CNPJs, os valores e o campo divergente');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Categorias diferentes', [12,13])), 'Criação bloqueia categorias diferentes com representante igual');
+    $db->exec('UPDATE pessoa SET categoria_cliente_id=NULL WHERE id=13');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Categoria ausente', [12,13])), 'Criação bloqueia categoria definida junto de categoria ausente');
+    $db->exec('UPDATE pessoa SET categoria_cliente_id=6 WHERE id=13; UPDATE complemento SET representante_id=NULL WHERE pessoa_id=13');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Representante ausente', [12,13])), 'Criação bloqueia representante definido junto de representante ausente');
+    $db->exec('UPDATE complemento SET representante_id=0 WHERE pessoa_id=12');
+    grupoCheck(grupoTransaction(fn()=>GrupoEconomicoService::avisoDivergencias([12,13])) === null, 'Zero e nulo identificam empresas sem representante');
+    $db->exec('UPDATE complemento SET representante_id=2 WHERE pessoa_id=12');
+    $db->exec('UPDATE complemento SET representante_id=1 WHERE pessoa_id=13; UPDATE pessoa SET categoria_cliente_id=5 WHERE id=2');
+    grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::salvar($alfa, 'Tentativa de edição', [1,2])), 'Edição bloqueia divergência que surgiu depois do cadastro');
+    $alfaSemMudancas = grupoTransaction(fn()=>GrupoEconomicoService::obter($alfa));
+    grupoCheck($alfaSemMudancas['nome'] === 'Grupo Alfa' && array_map('intval', $alfaSemMudancas['empresas']) === [1,2], 'Edição bloqueada preserva nome e vínculos');
+    $db->exec('UPDATE pessoa SET categoria_cliente_id=6 WHERE id=2');
+
     $beta = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Beta', [3,4,4]));
+    $db->exec('UPDATE complemento SET representante_id=1 WHERE pessoa_id IN (6,7,9)');
     $diretoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Direto', [5,6]));
     $conflitoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Conflito', [7,8,9]));
+    $db->exec('UPDATE complemento SET representante_id=2 WHERE pessoa_id IN (6,9); UPDATE complemento SET representante_id=3 WHERE pessoa_id=7');
     $vencidoGrupo = grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Grupo Vencido', [10,11]));
     $list = grupoTransaction(fn()=>GrupoEconomicoService::listar('filial alfa'));
     grupoCheck($list['total'] === 1 && (int) $list['items'][0]->id === $alfa, 'CRUD pesquisa por empresa vinculada, sem duplicar grupos');
@@ -247,6 +278,7 @@ try {
         && (float) $db->query('SELECT sum(comissao_centro_custo) FROM centro_custo_nota WHERE nota_baixada_id=104')->fetchColumn() === 120.0,
         'Reprocessamento não troca atribuição nem recria rateio de grupo já fechado');
     grupoReject(fn()=>grupoTransaction(fn()=>GrupoEconomicoService::obter($alfa)), 'Grupo arquivado não retorna no editor');
+    $db->exec('UPDATE complemento SET representante_id=1 WHERE pessoa_id=2');
     grupoTransaction(fn()=>GrupoEconomicoService::salvar(null, 'Novo grupo permitido', [1,2]));
     grupoCheck(true, 'Empresas de grupo arquivado podem entrar em novo grupo');
 

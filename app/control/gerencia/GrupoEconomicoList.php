@@ -123,9 +123,11 @@ class GrupoEconomicoList extends TPage
         self::autorizar();
         try {
             $dados = ['id' => '', 'nome' => '', 'empresas' => []];
+            $aviso = null;
             if (!empty($param['key'])) {
                 TTransaction::open('minicrm');
                 $dados = GrupoEconomicoService::obter(GrupoEconomicoService::id($param['key']));
+                $aviso = GrupoEconomicoService::avisoDivergencias($dados['empresas']);
                 TTransaction::close();
             } elseif ($somenteLeitura) {
                 throw new DomainException('Grupo não encontrado.');
@@ -157,6 +159,13 @@ class GrupoEconomicoList extends TPage
                 if ($somenteLeitura) { $field->setEditable(false); }
             }
             $form->addFields([$id, $csrf]);
+            if ($aviso !== null) {
+                $alerta = new TElement('div');
+                $alerta->class = 'alert alert-warning';
+                $alerta->role = 'status';
+                $alerta->add(self::formatarAviso($aviso));
+                $form->addContent([$alerta]);
+            }
             foreach (['Nome do grupo' => $nome, 'Empresas vinculadas' => $empresas] as $texto => $field) {
                 $label = new TLabel($texto);
                 $label->setProperty('for', $field->getId());
@@ -176,6 +185,12 @@ class GrupoEconomicoList extends TPage
             error_log('Falha ao abrir grupo econômico: ' . get_class($e));
             new TMessage('error', 'Não foi possível abrir o grupo. Tente novamente.');
         }
+    }
+
+    private static function formatarAviso(string $aviso): string
+    {
+        $texto = str_replace("\n", '</p><p>', htmlspecialchars($aviso, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'));
+        return '<div style="max-height:40vh;overflow:auto"><p>' . $texto . '</p></div>';
     }
 
     private static function validarPost(string $purpose): array
@@ -203,7 +218,7 @@ class GrupoEconomicoList extends TPage
             TApplication::loadPage(self::class, 'onReload');
         } catch (DomainException $e) {
             TTransaction::rollback();
-            new TMessage('error', $e->getMessage());
+            new TMessage('error', self::formatarAviso($e->getMessage()));
         } catch (Throwable $e) {
             TTransaction::rollback();
             if ($e instanceof PDOException && $e->getCode() === '23505') {
